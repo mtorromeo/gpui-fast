@@ -1297,6 +1297,7 @@ mod tests {
                             glyph_ix: 2,
                         }]),
                         wrap_width: Some(px(16.)),
+                        ascending: std::sync::OnceLock::new(),
                     }),
                     text: line.text,
                     decoration_runs: line.decoration_runs.into_vec(),

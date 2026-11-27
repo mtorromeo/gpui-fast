@@ -9,7 +9,7 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -304,6 +304,11 @@ pub struct WrappedLineLayout {
 
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
+
+    /// Whether every run's glyph indices ascend, which is what bisection
+    /// needs. Found on first use, so a line never asked for a position costs
+    /// nothing. Right-to-left runs descend and keep the scan.
+    pub(crate) ascending: OnceLock<bool>,
 }
 
 /// A boundary at which a line was wrapped
@@ -445,33 +450,62 @@ impl WrappedLineLayout {
     }
 
     /// Returns the pixel position for the given byte index.
+    ///
+    /// Bisects the lines instead of scanning them: a line of text with
+    /// thousands of characters made every position a scan of all its glyphs,
+    /// and a selection asks for two positions per character, so a selection
+    /// over one long paragraph took quadratic time (`gpui-base`'s
+    /// `project_selection` asks for each character).
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
-        let mut line_start_ix = 0;
-        let line_end_indices = self
-            .wrap_boundaries
-            .iter()
-            .map(|wrap_boundary| {
-                let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
-                let glyph = &run.glyphs[wrap_boundary.glyph_ix];
-                glyph.index
-            })
-            .chain([self.len()])
-            .enumerate();
-        for (ix, line_end_ix) in line_end_indices {
-            let line_y = ix as f32 * line_height;
-            if index < line_start_ix {
-                break;
-            } else if index > line_end_ix {
-                line_start_ix = line_end_ix;
-                continue;
+        if index > self.len() {
+            return None;
+        }
+        // Line `k` ends where wrap boundary `k` starts the next line, and the
+        // last line ends at the text's end. Ends ascend, so the line holding
+        // `index` is the first one ending at or after it, as the scan found.
+        let end_of = |line: usize| match self.wrap_boundaries.get(line) {
+            Some(boundary) => {
+                let run = &self.unwrapped_layout.runs[boundary.run_ix];
+                run.glyphs[boundary.glyph_ix].index
+            }
+            None => self.len(),
+        };
+        let (mut low, mut high) = (0, self.wrap_boundaries.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if end_of(mid) < index {
+                low = mid + 1;
             } else {
-                let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
-                let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
-                return Some(point(x, line_y));
+                high = mid;
             }
         }
+        let line_start_ix = if low == 0 { 0 } else { end_of(low - 1) };
+        let line_start_x = self.x_for_index(line_start_ix);
+        let x = self.x_for_index(index) - line_start_x;
+        let line_y = low as f32 * line_height;
+        Some(point(x, line_y))
+    }
 
-        None
+    /// `LineLayout::x_for_index` of the unwrapped line, by bisection in each
+    /// run when the run's indices ascend.
+    fn x_for_index(&self, index: usize) -> Pixels {
+        let ascending = *self.ascending.get_or_init(|| {
+            self.unwrapped_layout.runs.iter().all(|run| {
+                run.glyphs
+                    .windows(2)
+                    .all(|pair| pair[0].index <= pair[1].index)
+            })
+        });
+        if !ascending {
+            return self.unwrapped_layout.x_for_index(index);
+        }
+        for run in &self.unwrapped_layout.runs {
+            let at = run.glyphs.partition_point(|glyph| glyph.index < index);
+            if let Some(glyph) = run.glyphs.get(at) {
+                return glyph.position.x;
+            }
+        }
+        self.unwrapped_layout.width
     }
 }
 
@@ -646,6 +680,7 @@ impl LineLayoutCache {
                 unwrapped_layout,
                 wrap_boundaries,
                 wrap_width,
+                ascending: OnceLock::new(),
             });
             let key = Arc::new(CacheKey {
                 text,
@@ -1067,5 +1102,171 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+    /// The scan `position_for_index` was: the reference the bisection must
+    /// equal at every index.
+    fn scanned_position(
+        layout: &WrappedLineLayout,
+        index: usize,
+        line_height: Pixels,
+    ) -> Option<Point<Pixels>> {
+        let mut line_start_ix = 0;
+        let line_end_indices = layout
+            .wrap_boundaries
+            .iter()
+            .map(|wrap_boundary| {
+                let run = &layout.unwrapped_layout.runs[wrap_boundary.run_ix];
+                run.glyphs[wrap_boundary.glyph_ix].index
+            })
+            .chain([layout.len()])
+            .enumerate();
+        for (ix, line_end_ix) in line_end_indices {
+            let line_y = ix as f32 * line_height;
+            if index < line_start_ix {
+                break;
+            } else if index > line_end_ix {
+                line_start_ix = line_end_ix;
+                continue;
+            } else {
+                let line_start_x = scanned_x(&layout.unwrapped_layout, line_start_ix);
+                let x = scanned_x(&layout.unwrapped_layout, index) - line_start_x;
+                return Some(point(x, line_y));
+            }
+        }
+        None
+    }
+
+    /// `LineLayout::x_for_index` as it was written: the first glyph, in
+    /// order, whose index is not before `index`.
+    fn scanned_x(layout: &LineLayout, index: usize) -> Pixels {
+        for run in &layout.runs {
+            for glyph in &run.glyphs {
+                if glyph.index >= index {
+                    return glyph.position.x;
+                }
+            }
+        }
+        layout.width
+    }
+
+    /// A small deterministic generator, so the layouts are the same on every run.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, below: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(self.0 >> 33).unwrap_or(0) % below.max(1)
+        }
+    }
+
+    /// A line of `len` bytes in runs of random length. A run is ascending, as
+    /// text is shaped left to right, or descending, as a right-to-left run is
+    /// laid out. Repeated indices are clusters of glyphs. Wrap boundaries are
+    /// the text positions in `wraps`, found in the glyphs.
+    fn random_layout(seed: u64, len: usize, descending_run: bool) -> WrappedLineLayout {
+        let mut rng = Lcg(seed);
+        let mut runs = Vec::new();
+        let mut index = 0;
+        let mut x = 0.0_f32;
+        let mut run_no = 0;
+        while index < len {
+            let descending = descending_run && run_no == 1;
+            run_no += 1;
+            let mut positions = Vec::new();
+            let count = 1 + rng.next(40);
+            for _ in 0..count {
+                if index >= len {
+                    break;
+                }
+                positions.push(index);
+                index += 1 + rng.next(2) * rng.next(3);
+            }
+            if descending {
+                positions.reverse();
+            }
+            let glyphs = positions
+                .into_iter()
+                .map(|glyph_index| {
+                    x += 3.0 + rng.next(5) as f32;
+                    ShapedGlyph {
+                        id: GlyphId(1),
+                        position: point(px(x), px(0.)),
+                        index: glyph_index.min(len),
+                        is_emoji: false,
+                    }
+                })
+                .collect();
+            runs.push(ShapedRun {
+                font_id: FontId(0),
+                glyphs,
+            });
+        }
+        let mut wraps: Vec<usize> = (0..len).filter(|_| rng.next(60) == 0).collect();
+        wraps.dedup();
+        let wrap_boundaries = wraps
+            .iter()
+            .filter_map(|&text| {
+                runs.iter().enumerate().find_map(|(run_ix, run)| {
+                    run.glyphs
+                        .iter()
+                        .position(|glyph| glyph.index == text)
+                        .map(|glyph_ix| WrapBoundary { run_ix, glyph_ix })
+                })
+            })
+            .collect();
+        WrappedLineLayout {
+            unwrapped_layout: Arc::new(LineLayout {
+                font_size: px(10.),
+                width: px(x + 3.0),
+                ascent: px(8.),
+                descent: px(-2.),
+                runs,
+                len,
+            }),
+            wrap_boundaries,
+            wrap_width: Some(px(120.)),
+            ascending: OnceLock::new(),
+        }
+    }
+
+    /// Bisection gives the scan's position at every index, for ascending runs,
+    /// for a right-to-left run that takes the scan, and across wrapped lines.
+    #[test]
+    fn bisection_gives_the_scans_position_at_every_index() {
+        let line_height = px(20.);
+        for seed in 0..40 {
+            for &descending in &[false, true] {
+                let layout = random_layout(seed, 300 + usize::try_from(seed).unwrap_or(0) * 7, descending);
+                for index in 0..=layout.len() {
+                    assert_eq!(
+                        layout.position_for_index(index, line_height),
+                        scanned_position(&layout, index, line_height),
+                        "seed {seed}, descending {descending}, index {index}"
+                    );
+                }
+                assert_eq!(layout.position_for_index(layout.len() + 1, line_height), None);
+            }
+        }
+    }
+
+    /// A long paragraph's positions are found without scanning it: 40 000
+    /// characters asked for at every index, in one line, must not take
+    /// quadratic time. The bound is far above what the bisection needs.
+    #[test]
+    fn a_long_line_is_asked_for_every_position_in_time() {
+        let layout = random_layout(7, 40_000, false);
+        let started = std::time::Instant::now();
+        let mut found = 0_usize;
+        for index in 0..=layout.len() {
+            if layout.position_for_index(index, px(20.)).is_some() {
+                found += 1;
+            }
+        }
+        assert_eq!(found, layout.len() + 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }

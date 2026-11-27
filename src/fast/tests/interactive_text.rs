@@ -329,6 +329,7 @@ fn line(
         })
         .collect();
     WrappedLineLayout {
+        ascending: std::sync::OnceLock::new(),
         unwrapped_layout: Arc::new(LineLayout {
             font_size: px(10.),
             width: px(width),
